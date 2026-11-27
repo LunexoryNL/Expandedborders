@@ -1,0 +1,234 @@
+-- Sandbox Border Fix and one-time removal of scenery group 1612.
+-- The delete is queued through the game's normal undo/change-list system
+-- after an editor mode is active and that group exists in the loaded park.
+
+local global = _G
+local api = global.api
+local pcall = global.pcall
+local type = global.type
+local string = global.string
+local pairs = global.pairs
+local math = global.math
+local unpack = global.unpack or (global.table and global.table.unpack)
+local setmetatable = global.setmetatable
+
+local SandboxBorderFix = module(...)
+local TARGET_HALF_SIZE = 5000
+local TARGET_GROUP_ID = 1612
+local installed = false
+local requireHookInstalled = false
+local modeHelperPatched = false
+local baseEditModePatched = false
+local cleanupQueued = false
+local undoHooksInstalled = false
+local forceRemovalThreads = setmetatable({}, { __mode = "k" })
+local forcedDeletePreviews = setmetatable({}, { __mode = "k" })
+
+local function get_component(vector, getter, field)
+	local value
+	pcall(function()
+		if type(vector[getter]) == "function" then
+			value = vector[getter](vector)
+		else
+			value = vector[field]
+		end
+	end)
+	return value
+end
+
+local function with_component(vector, method, value)
+	if type(vector[method]) == "function" then
+		return vector[method](vector, value)
+	end
+	return vector
+end
+
+local function expand_park(park)
+	if park == nil or type(park.GetParkBoundary) ~= "function" or type(park.SetParkBoundary) ~= "function" then
+		return
+	end
+	local ok, position, halfSize = pcall(park.GetParkBoundary, park)
+	if not ok or position == nil or halfSize == nil then return end
+	local x = get_component(halfSize, "GetX", "x")
+	local y = get_component(halfSize, "GetY", "y")
+	if type(x) ~= "number" or type(y) ~= "number" then return end
+	local px = get_component(position, "GetX", "x")
+	local py = get_component(position, "GetY", "y")
+	if x >= TARGET_HALF_SIZE and y >= TARGET_HALF_SIZE and px == 0 and py == 0 then return end
+	local okBuild, centered, expanded = pcall(function()
+		local newPosition = with_component(position, "WithX", 0)
+		newPosition = with_component(newPosition, "WithY", 0)
+		local newHalfSize = with_component(halfSize, "WithX", math.max(x, TARGET_HALF_SIZE))
+		newHalfSize = with_component(newHalfSize, "WithY", math.max(y, TARGET_HALF_SIZE))
+		return newPosition, newHalfSize
+	end)
+	if okBuild and centered ~= nil and expanded ~= nil then
+		pcall(park.SetParkBoundary, park, centered, expanded)
+	end
+end
+
+local function patchWorldApi()
+	if installed or api == nil or api.world == nil or type(api.world.GetWorldAPIs) ~= "function" then return end
+	local original = api.world.GetWorldAPIs
+	local function wrapped(...)
+		local world = original(...)
+		if world ~= nil and world.park ~= nil then expand_park(world.park) end
+		return world
+	end
+	local ok = pcall(function() api.world.GetWorldAPIs = wrapped end)
+	installed = ok
+	if ok then pcall(function() local world = original(); if world then expand_park(world.park) end end) end
+end
+
+local function installUndoHooks()
+	if undoHooksInstalled or api == nil or api.undo == nil then return end
+	local undo = api.undo
+	if type(undo.PreviewChangeList) ~= "function" or type(undo.CanCommitPreview) ~= "function" then return end
+	local originalPreview = undo.PreviewChangeList
+	local originalCanCommit = undo.CanCommitPreview
+	undo.PreviewChangeList = function(...)
+		local waitToken, previewToken = originalPreview(...)
+		local thread = global.coroutine.running()
+		if thread ~= nil and forceRemovalThreads[thread] and previewToken ~= nil then
+			forcedDeletePreviews[previewToken] = true
+			forceRemovalThreads[thread] = nil
+		end
+		return waitToken, previewToken
+	end
+	undo.CanCommitPreview = function(previewToken, ...)
+		local canCommit = originalCanCommit(previewToken, ...)
+		if canCommit == false and forcedDeletePreviews[previewToken] then
+			pcall(function() api.debug.Trace("[SandboxBorderFix] Forcing only the group 1612 delete preview") end)
+			return true
+		end
+		return canCommit
+	end
+	undoHooksInstalled = true
+end
+
+local function tryQueueGroupRemoval(mode)
+	if cleanupQueued or type(mode) ~= "table" or type(mode.RequestUndoOperation) ~= "function" then return end
+	local world
+	local okWorld = pcall(function() world = api.world.GetWorldAPIs() end)
+	if not okWorld or world == nil or world.placement == nil or type(world.placement.HasCommittedData) ~= "function" then return end
+	local okExists, exists = pcall(world.placement.HasCommittedData, world.placement, TARGET_GROUP_ID)
+	if not okExists or not exists then return end
+	local ok, accepted = pcall(mode.RequestUndoOperation, mode, function(changeList)
+		local thread = global.coroutine.running()
+		if thread ~= nil then forceRemovalThreads[thread] = true end
+		local currentWorld = api.world.GetWorldAPIs()
+		if not currentWorld.placement:HasCommittedData(TARGET_GROUP_ID) then return end
+		local SceneryEditHelper = global.require("Editors.Scenery.SceneryEditHelper")
+		local hierarchy = changeList
+		local composite = hierarchy:CreateCompositeObject({})
+		local partSet = currentWorld.scenery:CreateBuildingPartSet()
+		partSet:Add(TARGET_GROUP_ID)
+		if type(composite.SetShouldIgnoreParkBoundary) == "function" then
+			composite:SetShouldIgnoreParkBoundary()
+		end
+		SceneryEditHelper.NonYielding_AddSelectionToDestroyIntoCompositeObject(hierarchy, composite, partSet)
+		SceneryEditHelper.Yielding_DestroyCompositeContents(currentWorld, hierarchy, composite)
+	end)
+	if ok and accepted then
+		cleanupQueued = true
+		pcall(function() api.debug.Trace("[SandboxBorderFix] Queued removal of group 1612") end)
+	end
+end
+
+local function patchMultiSelectMode(mode)
+	if type(mode) ~= "table" or type(mode._DeleteSelection) ~= "function" or mode._sandboxBorderFixPatched then return end
+	local originalDeleteSelection = mode._DeleteSelection
+	mode._DeleteSelection = function(self, ...)
+		if self.nGroupID == TARGET_GROUP_ID then
+			local thread = global.coroutine.running()
+			if thread ~= nil then forceRemovalThreads[thread] = true end
+		end
+		return originalDeleteSelection(self, ...)
+	end
+	mode._sandboxBorderFixPatched = true
+end
+
+local function patchBaseEditMode(baseEditMode)
+	if baseEditModePatched or type(baseEditMode) ~= "table" or type(baseEditMode.Init) ~= "function" then return end
+	local originalInit = baseEditMode.Init
+	baseEditMode.Init = function(self, ...)
+		local result = originalInit(self, ...)
+		pcall(tryQueueGroupRemoval, self)
+		return result
+	end
+	baseEditModePatched = true
+end
+
+local function patchModeHelper(modeHelper)
+	if modeHelperPatched or type(modeHelper) ~= "table" then return end
+	if type(modeHelper.SetModes) == "function" then
+		local originalSetModes = modeHelper.SetModes
+		modeHelper.SetModes = function(self, modes, ...)
+			pcall(global.require, "Editors.Shared.BaseEditMode")
+			if type(modes) == "table" then
+				for _, moduleName in pairs(modes) do
+					if type(moduleName) == "string" then pcall(global.require, moduleName) end
+				end
+			end
+			return originalSetModes(self, modes, ...)
+		end
+	end
+	if type(modeHelper.Advance) ~= "function" then return end
+	local originalAdvance = modeHelper.Advance
+	modeHelper.Advance = function(self, ...)
+		local results = { originalAdvance(self, ...) }
+		pcall(tryQueueGroupRemoval, self.currentMode)
+		if type(unpack) == "function" then return unpack(results) end
+		return results[1]
+	end
+	modeHelperPatched = true
+end
+
+local function onRequiredModule(name, loaded)
+	if type(name) == "string" then
+		local key = string.lower(name)
+		if key == "gamehelpers.modehelper" then
+			patchModeHelper(loaded)
+		elseif key == "editors.select.multiselectmode" then
+			patchMultiSelectMode(loaded)
+		elseif key == "editors.shared.baseeditmode" then
+			patchBaseEditMode(loaded)
+		end
+	end
+	return loaded
+end
+
+local function installRequireHook()
+	if requireHookInstalled or global.package == nil then return end
+	requireHookInstalled = true
+	local originalRequire = global.require
+	if type(originalRequire) == "function" then
+		global.require = function(name, ...)
+			return onRequiredModule(name, originalRequire(name, ...))
+		end
+	end
+	local originalTryRequire = global.tryrequire
+	if type(originalTryRequire) == "function" then
+		global.tryrequire = function(name, ...)
+			return onRequiredModule(name, originalTryRequire(name, ...))
+		end
+	end
+	local loaded = global.package.loaded
+	patchModeHelper(loaded["gamehelpers.modehelper"] or loaded["GameHelpers.ModeHelper"])
+	patchMultiSelectMode(loaded["editors.select.multiselectmode"] or loaded["Editors.Select.MultiSelectMode"])
+	patchBaseEditMode(loaded["editors.shared.baseeditmode"] or loaded["Editors.Shared.BaseEditMode"])
+end
+
+local function install()
+	installRequireHook()
+	installUndoHooks()
+	patchWorldApi()
+end
+
+SandboxBorderFix.Install = install
+SandboxBorderFix.AddContentToCall = function(_contentToCall)
+	install()
+	patchWorldApi()
+end
+
+install()
